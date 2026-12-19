@@ -16,6 +16,33 @@ name: rescue-ai-local
 #
 # Секреты не коммитятся: держите их в локальном `.env` (см. .env.example).
 
+x-airflow-common: &airflow-common
+  # Stock-образ Airflow (как в проде через apache-airflow Helm).
+  # DAG-и в compose демо-режиме подгружаются через volume mount
+  # ниже; реальный код стадий ML-пайплайна (rescue-ai-batch-worker)
+  # запускается в проде KubernetesPodOperator'ом, который требует
+  # доступа к Kubernetes API. В docker-compose dev-стенде Airflow
+  # поднят как сервис (для проверки UI, парсинга DAG-файлов, миграций
+  # metadata DB), но фактический запуск таски `rescue_batch_pipeline`
+  # вернёт ошибку подключения к kube-apiserver — это сознательное
+  # решение, чтобы DAG-код не содержал ветки с заглушками.
+  image: apache/airflow:2.9.3
+  user: "50000:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-rescue_ai}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+    BATCH_IMAGE: ${BATCH_IMAGE:-rescue-ai-batch-worker:dev}
+    AIRFLOW_CONN_RESCUE_APP_DB: postgresql://${POSTGRES_USER:-rescue_ai}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rescue_ai}
+    AIRFLOW_CONN_RESCUE_S3: '{"conn_type":"aws","login":"${MINIO_ROOT_USER:?set MINIO_ROOT_USER}","password":"${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}","extra":{"endpoint_url":"http://minio:9000","region_name":"${ARTIFACTS_S3_REGION:-us-east-1}","bucket":"${ARTIFACTS_S3_BUCKET:-rescue-ai-artifacts}","prefix":"${ARTIFACTS_S3_PREFIX:-missions}"}}'
+  volumes:
+    - ./infra/airflow/dags:/opt/airflow/dags:ro
+    - ./infra/airflow/logs:/opt/airflow/logs
+    - ./infra/airflow/plugins:/opt/airflow/plugins:ro
+    - airflow_data:/opt/airflow/airflow_home
+
 services:
   postgres:
     image: postgres:16
@@ -40,7 +67,12 @@ services:
       retries: 12
 
   minio:
-    image: minio/minio:latest
+    # Upstream `minio/minio` больше не публикуется в Docker Hub (анонимный
+    # pull отдаёт "repository does not exist"), поэтому берём публичную
+    # сборку того же сервера от Chainguard: те же аргументы `server /data`,
+    # тот же API/консоль, внутри уже есть `mc` (используется в healthcheck
+    # и в minio-init). Образ работает под nonroot.
+    image: chainguard/minio:latest
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -52,13 +84,18 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+      # В образе нет curl — готовность проверяем штатным `mc ready`.
+      test:
+        - CMD-SHELL
+        - mc alias set hc http://localhost:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null && mc ready hc
       interval: 5s
       timeout: 5s
       retries: 12
 
   minio-init:
-    image: minio/mc:latest
+    # `mc` берём из того же образа minio (отдельный minio/mc в Docker Hub
+    # тоже больше не доступен), entrypoint ниже подменяет его на sh.
+    image: chainguard/minio:latest
     depends_on:
       minio:
         condition: service_healthy
@@ -207,33 +244,6 @@ services:
       BATCH_EXPORTER_SCRAPE_INTERVAL_SEC: "300"
     ports:
       - "8003:8003"
-
-  x-airflow-common: &airflow-common
-    # Stock-образ Airflow (как в проде через apache-airflow Helm).
-    # DAG-и в compose демо-режиме подгружаются через volume mount
-    # ниже; реальный код стадий ML-пайплайна (rescue-ai-batch-worker)
-    # запускается в проде KubernetesPodOperator'ом, который требует
-    # доступа к Kubernetes API. В docker-compose dev-стенде Airflow
-    # поднят как сервис (для проверки UI, парсинга DAG-файлов, миграций
-    # metadata DB), но фактический запуск таски `rescue_batch_pipeline`
-    # вернёт ошибку подключения к kube-apiserver — это сознательное
-    # решение, чтобы DAG-код не содержал ветки с заглушками.
-    image: apache/airflow:2.9.3
-    user: "50000:0"
-    environment: &airflow-env
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-rescue_ai}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/airflow
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
-      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
-      BATCH_IMAGE: ${BATCH_IMAGE:-rescue-ai-batch-worker:dev}
-      AIRFLOW_CONN_RESCUE_APP_DB: postgresql://${POSTGRES_USER:-rescue_ai}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rescue_ai}
-      AIRFLOW_CONN_RESCUE_S3: '{"conn_type":"aws","login":"${MINIO_ROOT_USER:?set MINIO_ROOT_USER}","password":"${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}","extra":{"endpoint_url":"http://minio:9000","region_name":"${ARTIFACTS_S3_REGION:-us-east-1}","bucket":"${ARTIFACTS_S3_BUCKET:-rescue-ai-artifacts}","prefix":"${ARTIFACTS_S3_PREFIX:-missions}"}}'
-    volumes:
-      - ./infra/airflow/dags:/opt/airflow/dags:ro
-      - ./infra/airflow/logs:/opt/airflow/logs
-      - ./infra/airflow/plugins:/opt/airflow/plugins:ro
-      - airflow_data:/opt/airflow/airflow_home
 
   airflow-init:
     <<: *airflow-common
